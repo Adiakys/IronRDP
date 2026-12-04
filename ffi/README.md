@@ -57,13 +57,12 @@ Read `ActiveStage.DisplayControlState` after each `Process` call: it moves from 
 `Unavailable` means the channel was not requested.
 `ActiveStage.DisplayControlCapabilities` exposes the server's monitor count and area limits once `Ready`.
 
-## Windows drive redirection
+## Drive redirection
 
 Select one or more directories on the `ConfigBuilder` before building the configuration.
 Each selected directory is announced as a remote drive during RDPDR channel initialization.
-Set `readOnly` to reject remote writes to that drive.
 Drive selection changes require a new connector and connection.
-Replace the example paths and credentials with values for your session.
+The example selects Windows directories; replace its paths and credentials with values for your session.
 The connector advertises a silent RDPSND channel for RDPDR compatibility; it does not play audio.
 By default, the compatibility channel does not request audio redirection.
 Attach native audio separately if playback is needed.
@@ -81,13 +80,19 @@ var config = builder.Build();
 var connector = ClientConnector.New(config, "127.0.0.1:3389");
 ```
 
-The root must be an absolute, normalized drive-letter path.
-Relative, parent-directory, UNC, device and verbatim paths are rejected.
 Drive names must be distinct after device-name sanitization and Unicode uppercase conversion.
 The path syntax is checked when adding the drive.
+
+On Windows, the root must be an absolute, normalized drive-letter path.
+Relative, parent-directory, UNC, device and verbatim paths are rejected.
+Set `readOnly` to reject remote writes to that drive.
 The directory must exist and be accessible when the server requests file I/O; it is not opened during configuration.
 Remote opens do not follow reparse points, so a root reached through a junction, symbolic link or mount point fails at that time; select the resolved directory instead.
-Drive redirection is supported only on Windows; other platforms return an error.
+
+On Linux and macOS, the root must be an absolute path without `.` or `..` components, and `readOnly` is rejected.
+`ClientConnector.New` resolves each root; a root unusable then, such as a missing directory, is still announced and serves nothing, as [Drive roots on macOS and Linux](../crates/ironrdp-rdpdr-native/README.md#drive-roots-on-macos-and-linux) describes.
+
+Drive redirection is supported only on Windows, Linux and macOS; other platforms return an error.
 
 Call `ActiveStage.PollRdpdrDeferred()` on a short timer, such as every 50 ms, even while the server sends no frames.
 Directory notifications and waiting file locks can complete asynchronously, and `Process` drains completions only after incoming frames.
@@ -96,6 +101,7 @@ Dispose each output iterator, output and response frame after use.
 
 Call `ClientConnector.WithStaticChannelRdpdr(computerName, smartCardDeviceId)` to add smartcard redirection.
 That call keeps the drives selected in the configuration.
+On Linux and macOS it fails when drives are selected, because their backend leaves smartcard calls unanswered.
 Drive IDs start at one, so choose a smartcard device ID that does not match a selected drive.
 Native audio playback can be attached before or after RDPDR without dropping its drive or smartcard configuration.
 
