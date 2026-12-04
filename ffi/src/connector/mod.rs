@@ -19,8 +19,8 @@ pub(crate) struct RdpdrConfiguration {
 
 impl RdpdrConfiguration {
     #[cfg_attr(
-        not(windows),
-        expect(clippy::unused_self, reason = "the drive list is always empty outside Windows")
+        not(any(windows, target_os = "linux", target_os = "macos")),
+        expect(clippy::unused_self, reason = "the drive list is always empty on these platforms")
     )]
     fn create_rdpdr(
         &self,
@@ -47,6 +47,26 @@ impl RdpdrConfiguration {
                 rdpdr = rdpdr.with_smartcard(device_id);
             }
             Ok(rdpdr)
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if !self.drives.is_empty() {
+            // The Unix drive backend leaves smartcard calls unanswered, which would hang the server-side WinSCard caller.
+            if smart_card_device_id.is_some() {
+                return Err("smartcard redirection with redirected drives is supported only on Windows".into());
+            }
+
+            let backend = self.drives.iter().fold(
+                ironrdp_rdpdr_native::backend::NixRdpdrBackend::default(),
+                |backend, drive| backend.with_drive_root(drive.device_id(), drive.root().to_owned()),
+            );
+            let drives = self
+                .drives
+                .iter()
+                .map(|drive| (drive.device_id(), drive.name().to_owned()))
+                .collect();
+            return Ok(
+                ironrdp::rdpdr::Rdpdr::new(Box::new(backend), computer_name.to_owned()).with_drives(Some(drives))
+            );
         }
         #[cfg(not(windows))]
         {
@@ -183,7 +203,8 @@ pub mod ffi {
                 ..Default::default()
             };
             if !rdpdr_configuration.drives.is_empty() {
-                // UNTESTED: The drive-only shape, without smartcard or audio attachment, is not exercised through RDPDR I/O.
+                // UNTESTED: On Windows, the drive-only shape, without smartcard or audio attachment,
+                // is not exercised through RDPDR I/O.
                 // `configured_drives_survive_smartcard_then_audio` and `configured_drives_survive_audio_then_smartcard`
                 // check read-only enforcement through the same `create_rdpdr` path; extend them if this path diverges.
                 let rdpdr = rdpdr_configuration.create_rdpdr(&config.connector.client_name, None)?;
@@ -259,6 +280,7 @@ pub mod ffi {
         /// WinSCard service; elsewhere every call fails with `SCARD_E_NO_SERVICE`.
         ///
         /// Preserves the drives selected in `ConfigBuilder`.
+        /// On Linux and macOS, fails when drives are selected, because their backend leaves smartcard calls unanswered.
         /// Drive IDs start at one, so the smartcard device ID must not match a selected drive.
         /// Call before connecting.
         /// When RDPSND is absent, a silent channel is installed because Windows servers do not communicate on RDPDR
@@ -1425,6 +1447,117 @@ mod tests {
         }
         drop(connector);
         assert_eq!(std::fs::read(path)?, b"ok");
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    // oracle: mutant serve a Unix drive from the root of another drive
+    #[test]
+    fn unix_drives_serve_their_own_roots() -> Result<(), Box<dyn core::error::Error>> {
+        use ironrdp::rdpdr::pdu::RdpdrPdu;
+        use ironrdp::rdpdr::pdu::efs::{
+            CapabilityMessage, CoreCapability, CoreCapabilityKind, CreateDisposition, CreateOptions, DesiredAccess,
+            DeviceCreateRequest, DeviceIoRequest, DeviceIoResponse, FileAttributes, MajorFunction, MinorFunction,
+            NtStatus, ServerDeviceAnnounceResponse, SharedAccess, VersionAndIdPdu, VersionAndIdPduKind,
+        };
+        use ironrdp::svc::SvcProcessor as _;
+        use ironrdp_core::{ReadCursor, WriteCursor, encode_vec};
+
+        struct TestDirectory(std::path::PathBuf);
+        impl Drop for TestDirectory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        // The temporary directory is canonicalized because macOS reaches it through the `/var` link.
+        let base = TestDirectory(
+            std::fs::canonicalize(std::env::temp_dir())?.join(format!("ffi-unix-drive-roots-{}", std::process::id())),
+        );
+        let first = base.0.join("first");
+        let second = base.0.join("second");
+        std::fs::create_dir_all(&first)?;
+        std::fs::create_dir_all(&second)?;
+        std::fs::write(second.join("only-second"), b"")?;
+
+        let mut builder = default_builder();
+        for (name, root) in [("First", &first), ("Second", &second)] {
+            builder
+                .add_redirected_drive(name, &root.to_string_lossy(), false)
+                .map_err(|_| "drive")?;
+        }
+        let config = builder.build().map_err(|_| "configuration")?;
+        let mut connector = ClientConnector::new(&config, "127.0.0.1:0").map_err(|_| "connector")?;
+        let rdpdr = connector
+            .0
+            .as_mut()
+            .ok_or("connector")?
+            .get_static_channel_processor_mut::<ironrdp::rdpdr::Rdpdr>()
+            .ok_or("RDPDR")?;
+        let version = |kind| {
+            RdpdrPdu::VersionAndIdPdu(VersionAndIdPdu {
+                version_major: 1,
+                version_minor: 12,
+                client_id: 0x1234,
+                kind,
+            })
+        };
+        rdpdr.process(&encode_vec(&version(VersionAndIdPduKind::ServerAnnounceRequest))?)?;
+        rdpdr.process(&encode_vec(&RdpdrPdu::CoreCapability(CoreCapability {
+            capabilities: vec![CapabilityMessage::new_general(1), CapabilityMessage::new_drive()],
+            kind: CoreCapabilityKind::ServerCoreCapabilityRequest,
+        }))?)?;
+        rdpdr.process(&encode_vec(&version(VersionAndIdPduKind::ServerClientIdConfirm))?)?;
+        rdpdr.process(&encode_vec(&RdpdrPdu::UserLoggedon)?)?;
+        for device_id in [1, 2] {
+            let response = RdpdrPdu::ServerDeviceAnnounceResponse(ServerDeviceAnnounceResponse {
+                device_id,
+                result_code: NtStatus::SUCCESS,
+            });
+            rdpdr.process(&encode_vec(&response)?)?;
+        }
+
+        let mut open_status = |device_id: u32| -> Result<NtStatus, Box<dyn core::error::Error>> {
+            let request = DeviceCreateRequest {
+                device_io_request: DeviceIoRequest {
+                    device_id,
+                    file_id: 0,
+                    completion_id: 1,
+                    major_function: MajorFunction::Create,
+                    minor_function: MinorFunction::from(0),
+                },
+                desired_access: DesiredAccess::GENERIC_READ,
+                allocation_size: 0,
+                file_attributes: FileAttributes::empty(),
+                shared_access: SharedAccess::FILE_SHARE_READ,
+                create_disposition: CreateDisposition::FILE_OPEN,
+                create_options: CreateOptions::empty(),
+                path: "\\only-second".to_owned(),
+            };
+            let mut encoded = encode_vec(&RdpdrPdu::DeviceIoRequest(request.device_io_request.clone()))?;
+            encoded.resize(4 + request.size(), 0);
+            request.encode(&mut WriteCursor::new(&mut encoded[4..]))?;
+            let messages = rdpdr.process(&encoded)?;
+            let bytes = messages.first().ok_or("create response")?.encode_unframed_pdu()?;
+            Ok(DeviceIoResponse::decode(&mut ReadCursor::new(&bytes[4..]))?.io_status)
+        };
+        assert_ne!(open_status(1)?, NtStatus::SUCCESS);
+        assert_eq!(open_status(2)?, NtStatus::SUCCESS);
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    // oracle: mutant attach a Unix drive backend that leaves smartcard calls unanswered
+    #[test]
+    fn unix_smartcard_with_drives_is_refused() -> Result<(), &'static str> {
+        let root = std::env::current_dir().map_err(|_| "current directory")?;
+        let mut builder = default_builder();
+        builder
+            .add_redirected_drive("Shared", &root.to_string_lossy(), false)
+            .map_err(|_| "drive")?;
+        let config = builder.build().map_err(|_| "config")?;
+        let mut connector = ClientConnector::new(&config, "127.0.0.1:0").map_err(|_| "connector")?;
+        assert!(connector.with_static_channel_rdpdr("client", 42).is_err());
         Ok(())
     }
 

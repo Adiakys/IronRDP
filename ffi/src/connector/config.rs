@@ -6,13 +6,58 @@ use self::ffi::PerformanceFlagsType;
 #[cfg(windows)]
 pub(crate) type RedirectedDrive = ironrdp_rdpdr_native::RedirectedDrive;
 
-/// Drive redirection is Windows-only, so this type has no values.
+/// A drive that `add_redirected_drive` has validated, stored as built so nothing validates it again.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Debug)]
+pub(crate) struct RedirectedDrive {
+    device_id: u32,
+    name: String,
+    root: String,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl RedirectedDrive {
+    fn new(device_id: u32, name: String, root: String, read_only: bool) -> Result<Self, &'static str> {
+        if read_only {
+            return Err("read-only drives are supported only on Windows");
+        }
+        if name.is_empty() {
+            return Err("redirected drive display name must not be empty");
+        }
+        if name.contains('\0') {
+            return Err("redirected drive display name must not contain NUL");
+        }
+        // The Unix backend serves nothing from a relative root or one with a NUL, `.` or `..` component,
+        // so such a root is rejected here.
+        if !root.starts_with('/')
+            || root.contains('\0')
+            || root.split('/').any(|component| matches!(component, "." | ".."))
+        {
+            return Err("redirected drive root must be an absolute path without NUL, . or .. components");
+        }
+        Ok(Self { device_id, name, root })
+    }
+
+    pub(crate) fn device_id(&self) -> u32 {
+        self.device_id
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn root(&self) -> &str {
+        &self.root
+    }
+}
+
+/// Drive redirection is unsupported on platforms other than Windows, Linux and macOS, so this type has no values.
 ///
 /// INVARIANT: Every drive list with this element type is empty by construction.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 pub(crate) type RedirectedDrive = core::convert::Infallible;
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 /// Returns the drive name as announced in DeviceData, without a trailing colon and uppercased, for duplicate detection.
 ///
 /// The uppercase fold and the dropped trailing colon are a deliberately conservative client-side policy:
@@ -128,7 +173,7 @@ pub mod ffi {
         pub direct_dvc: Option<DirectDvcConfig>,
         redirected_drives: Vec<super::RedirectedDrive>,
         /// Sanitized names of `redirected_drives`, kept so each addition checks for collisions without re-deriving them.
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
         redirected_drive_wire_names: Vec<String>,
     }
 
@@ -296,13 +341,15 @@ pub mod ffi {
             self.direct_dvc = Some(direct_dvc.clone());
         }
 
-        /// Selects a Windows directory to redirect as a remote drive.
+        /// Selects a directory to redirect as a remote drive.
         ///
-        /// The root must be an absolute, normalized drive-letter path.
+        /// On Windows the root must be an absolute, normalized drive-letter path,
+        /// and read-only drives reject remote writes.
+        /// On Linux and macOS the root must be an absolute path without `.` or `..` components,
+        /// and read-only drives are rejected.
         /// Drive IDs are assigned in selection order, starting at one.
-        /// Read-only drives reject remote writes.
         /// This setting applies to every connector built from this configuration and requires reconnecting to change.
-        /// Drive redirection is unsupported on non-Windows platforms.
+        /// Drive redirection is unsupported on platforms other than Windows, Linux and macOS.
         /// RDPDR announces redirected devices with [MS-RDPEFS] 2.2.3.1, "Client Device List Announce".
         ///
         /// [MS-RDPEFS]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpefs/d8b2bc1c-0207-4c15-abe3-62eaa2afcaf1
@@ -312,7 +359,7 @@ pub mod ffi {
             root_path: &str,
             read_only: bool,
         ) -> Result<(), Box<IronRdpError>> {
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
             {
                 let wire_name = super::drive_wire_name(display_name);
                 if self.redirected_drive_wire_names.contains(&wire_name) {
@@ -320,6 +367,10 @@ pub mod ffi {
                 }
                 let device_id =
                     u32::try_from(self.redirected_drives.len() + 1).map_err(|_| "too many redirected drives")?;
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                let drive =
+                    super::RedirectedDrive::new(device_id, display_name.to_owned(), root_path.to_owned(), read_only)?;
+                #[cfg(windows)]
                 let drive = super::RedirectedDrive::new(
                     device_id,
                     display_name.to_owned(),
@@ -334,10 +385,10 @@ pub mod ffi {
                 Ok(())
             }
 
-            #[cfg(not(windows))]
+            #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
             {
                 let _ = (display_name, root_path, read_only);
-                Err("drive redirection is supported only on Windows".into())
+                Err("drive redirection is supported only on Windows, Linux and macOS".into())
             }
         }
 
@@ -545,13 +596,13 @@ mod tests {
         assert_ne!(super::drive_wire_name("C"), super::drive_wire_name("C:D"));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     // oracle: intent ffi/src/connector/INTENT.md §drive-name-collisions
     #[test]
     fn duplicate_wire_names_are_rejected_without_changing_drives() {
         let root_path = std::env::current_dir().unwrap().to_string_lossy().into_owned();
         let mut builder = buildable_builder();
-        assert!(builder.add_redirected_drive("Projects/Docs", &root_path, true).is_ok());
+        assert!(builder.add_redirected_drive("Projects/Docs", &root_path, false).is_ok());
         assert!(
             builder
                 .add_redirected_drive("projects_docs", &root_path, false)
@@ -562,10 +613,35 @@ mod tests {
             panic!("valid configuration");
         };
         assert_eq!(config.redirected_drives.len(), 2);
+        // oracle: mutant let a rejected drive take a device ID
         assert_eq!(config.redirected_drives[1].device_id(), 2);
     }
 
-    #[cfg(not(windows))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    // oracle: mutant accept a drive the Unix backend cannot serve, or let a rejected drive take its name
+    #[test]
+    fn unix_drives_the_backend_cannot_serve_are_rejected() {
+        let mut builder = buildable_builder();
+        for (display_name, root_path, read_only) in [
+            ("Shared", "/tmp", true),
+            ("Shared", "relative/folder", false),
+            ("Shared", "/tmp/../etc", false),
+            ("Shared", "/tmp/./folder", false),
+            ("Shared", "/tmp/bad\0root", false),
+            ("", "/tmp", false),
+            ("bad\0name", "/tmp", false),
+        ] {
+            assert!(
+                builder
+                    .add_redirected_drive(display_name, root_path, read_only)
+                    .is_err(),
+                "{display_name:?} at {root_path:?}, read-only {read_only}"
+            );
+        }
+        assert!(builder.add_redirected_drive("Shared", "/tmp", false).is_ok());
+    }
+
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     // oracle: mutant allow drive redirection on unsupported platforms
     #[test]
     fn redirected_drives_are_rejected_on_unsupported_platforms() {
